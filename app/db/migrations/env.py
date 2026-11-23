@@ -5,7 +5,16 @@ from sqlalchemy import engine_from_config, pool
 
 from app.config import get_settings
 from app.db.session import Base
-from app.models import AuditLog, OAuthAccount, Tenant, TenantMembership, User, UserSession  # noqa: F401
+from app.models import (  # noqa: F401
+    AuditLog,
+    EmailVerificationToken,
+    OAuthAccount,
+    ServiceAccount,
+    Tenant,
+    TenantMembership,
+    User,
+    UserSession,
+)
 
 config = context.config
 if config.config_file_name is not None:

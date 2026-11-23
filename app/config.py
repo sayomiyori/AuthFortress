@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 15
     service_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 30
+    require_email_verification: bool = False
+    email_verification_token_expire_minutes: int = Field(default=30, ge=1, le=1440)
 
     google_client_id: str = Field(default="", alias="GOOGLE_CLIENT_ID")
     google_client_secret: str = Field(default="", alias="GOOGLE_CLIENT_SECRET")
