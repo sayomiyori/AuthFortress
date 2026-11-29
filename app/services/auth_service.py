@@ -207,6 +207,47 @@ def session_is_active(
     return bool(redis_client.exists(f"session:{sid}"))
 
 
+def lock_user_and_verify_session(
+    db: Session,
+    redis_client,
+    *,
+    user_id: UUID,
+    session_id: str,
+) -> User | None:
+    """Lock the user row and re-establish active user + session state under the lock.
+
+    A concurrent request may deactivate the account or revoke the session while
+    this request waits for the row lock; returning ``None`` signals a 401.
+    """
+    locked = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if locked is None or not locked.is_active:
+        return None
+    if not session_is_active(db, redis_client, user_id=locked.id, session_id=session_id):
+        return None
+    return locked
+
+
+def verify_current_password(user: User, password: str | None) -> bool:
+    """Step-up check. Missing, malformed or OAuth-only credentials are denied.
+
+    The submitted value is passed to bcrypt untouched; nothing is stripped or
+    normalised, so a password that only differs by whitespace still fails.
+    """
+    if not password or user.hashed_password is None:
+        return False
+    try:
+        return verify_password(password, user.hashed_password)
+    except UnicodeError:
+        # A lone surrogate cannot be UTF-8 encoded; deny instead of a 500.
+        return False
+
+
 def revoke_session_rows(
     sessions,
     redis_client,

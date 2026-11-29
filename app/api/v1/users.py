@@ -150,6 +150,9 @@ def update_user(
         if existing:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already in use")
         user.email = body.email.lower()
+        if email_changed:
+            user.email_verified = False
+            user.email_verified_at = None
     if body.username is not None:
         user.username = body.username
     if body.password is not None:

@@ -4,6 +4,7 @@ from uuid import UUID
 
 import jwt
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from redis import Redis
 from sqlalchemy.orm import Session
@@ -20,11 +21,16 @@ from app.core.redis_client import get_redis
 from app.core.security import get_current_session_id, get_current_user
 from app.db.session import get_db
 from app.models.user import User
-from app.services import auth_service, jwt_service, totp_service
+from app.services import auth_service, email_verification_service, jwt_service, totp_service
 from app.services.audit_service import write_audit
+from app.services.email_verification_service import (
+    EmailVerificationSender,
+    InvalidVerificationTokenError,
+    SessionEndedError,
+    get_email_verification_sender,
+)
 from app.services.jwt_service import create_temp_2fa_token, decode_temp_2fa_token
 from app.services.oauth.token_crypto import decrypt_token, encrypt_token
-from app.services.password import verify_password
 
 router = APIRouter()
 
@@ -57,20 +63,10 @@ def _lock_caller(
     for the row lock, so authentication is re-established under the lock instead
     of trusting the request-start snapshot.
     """
-    locked = (
-        db.query(User)
-        .filter(User.id == user_id)
-        .populate_existing()
-        .with_for_update()
-        .first()
+    locked = auth_service.lock_user_and_verify_session(
+        db, redis_client, user_id=user_id, session_id=session_id
     )
-    # The request-start active check happened before this lock was acquired; a
-    # direct deactivation may have committed while this request was waiting.
-    if locked is None or not locked.is_active:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has ended")
-    if not auth_service.session_is_active(
-        db, redis_client, user_id=locked.id, session_id=session_id
-    ):
+    if locked is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has ended")
     return locked
 
@@ -90,18 +86,7 @@ def _enforce_stepup_limit(redis_client: Redis, user: User, *, route: str) -> Non
 
 
 def _verify_current_password(user: User, password: str | None) -> bool:
-    """Step-up check. Missing, malformed or OAuth-only credentials are denied.
-
-    The submitted value is passed to bcrypt untouched; nothing is stripped or
-    normalised, so a password that only differs by whitespace still fails.
-    """
-    if not password or user.hashed_password is None:
-        return False
-    try:
-        return verify_password(password, user.hashed_password)
-    except UnicodeError:
-        # A lone surrogate cannot be UTF-8 encoded; deny instead of a 500.
-        return False
+    return auth_service.verify_current_password(user, password)
 
 
 class RegisterBody(BaseModel):
@@ -182,6 +167,20 @@ class TwoFAVerifyResponse(BaseModel):
 
 class TwoFADisableBody(BaseModel):
     code: str = Field(min_length=6, max_length=32)
+
+
+class EmailVerificationConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(min_length=1, max_length=256)
+
+
+class EmailVerificationStatusResponse(BaseModel):
+    status: str
+
+
+class EmailVerificationConfirmResponse(BaseModel):
+    email_verified: bool
 
 
 @router.get("/me", response_model=MeResponse)
@@ -311,6 +310,18 @@ def login(
             details={"subject": _login_subject_key(body.email, settings.jwt_secret_key)},
         )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
+
+    if settings.require_email_verification and not user.email_verified:
+        auth_login_total.labels(method="password", status="failed").inc()
+        write_audit(
+            db,
+            action="login_failed",
+            user_id=user.id,
+            ip_address=ip,
+            user_agent=user_agent,
+            details={"reason": "email_not_verified"},
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Email verification required")
 
     if user.totp_enabled:
         temp = create_temp_2fa_token(settings, redis_client, user_id=str(user.id))
@@ -741,3 +752,104 @@ def twofa_disable(
         details={"result": "disabled", "sessions_revoked": revoked},
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/verify-email/request",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=EmailVerificationStatusResponse,
+)
+def request_email_verification_route(
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    current: User = Depends(get_current_user),
+    current_session_id: str = Depends(get_current_session_id),
+    redis_client: Redis = Depends(get_redis),
+    sender: EmailVerificationSender = Depends(get_email_verification_sender),
+):
+    allowed, retry_after = sliding_window_allow(
+        redis_client,
+        key=f"rl:verify_email:request:{current.id}",
+        limit=5,
+        window_seconds=600,
+    )
+    if not allowed:
+        rate_limit_exceeded_total.labels(route="verify_email_request").inc()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many verification requests",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    try:
+        locked, sent = email_verification_service.request_email_verification(
+            db,
+            settings,
+            redis_client,
+            sender,
+            user_id=current.id,
+            session_id=current_session_id,
+        )
+    except SessionEndedError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has ended") from exc
+
+    if not sent:
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "already_verified"},
+        )
+
+    write_audit(
+        db,
+        action="email_verification_requested",
+        user_id=locked.id,
+        ip_address=_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        details={},
+    )
+    return EmailVerificationStatusResponse(status="sent")
+
+
+@router.post(
+    "/verify-email/confirm",
+    response_model=EmailVerificationConfirmResponse,
+)
+def confirm_email_verification_route(
+    request: Request,
+    body: EmailVerificationConfirmRequest,
+    db: Session = Depends(get_db),
+    redis_client: Redis = Depends(get_redis),
+):
+    ip = _client_ip(request)
+    allowed, retry_after = sliding_window_allow(
+        redis_client,
+        key=f"rl:verify_email:confirm:{ip}",
+        limit=10,
+        window_seconds=60,
+    )
+    if not allowed:
+        rate_limit_exceeded_total.labels(route="verify_email_confirm").inc()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many verification attempts",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    try:
+        user = email_verification_service.confirm_email_verification(db, token=body.token)
+    except InvalidVerificationTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired verification token",
+        ) from exc
+
+    write_audit(
+        db,
+        action="email_verified",
+        user_id=user.id,
+        ip_address=ip,
+        user_agent=request.headers.get("user-agent"),
+        details={},
+    )
+    return EmailVerificationConfirmResponse(email_verified=True)
