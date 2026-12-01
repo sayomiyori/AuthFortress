@@ -118,3 +118,22 @@ def test_only_the_owner_can_manage_service_accounts(client):
     )
     assert denied.status_code == 404
     assert client.get(f"/api/v1/tenants/{tenant_id}/service-accounts", headers=outsider).status_code == 404
+
+
+def test_service_token_can_read_its_own_tenant_only_with_the_read_permission(client):
+    headers = register(client, "owner-read@example.com")
+    tenant_id = tenant_of(client, headers)
+    reader = account_in(client, headers, tenant_id, permissions=["tenant.read"])
+    limited = account_in(client, headers, tenant_id, permissions=["ai.read"])
+
+    readable = client.get(
+        f"/api/v1/tenants/{tenant_id}", headers={"Authorization": f"Bearer {token_for(client, reader)}"},
+    )
+    assert readable.status_code == 200
+    assert readable.json()["id"] == tenant_id
+    assert readable.json()["role"] == "owner"
+
+    denied = client.get(
+        f"/api/v1/tenants/{tenant_id}", headers={"Authorization": f"Bearer {token_for(client, limited)}"},
+    )
+    assert denied.status_code == 403
