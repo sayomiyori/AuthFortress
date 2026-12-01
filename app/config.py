@@ -59,6 +59,7 @@ class Settings(BaseSettings):
         return value
 
     access_token_expire_minutes: int = 15
+    service_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 30
 
     google_client_id: str = Field(default="", alias="GOOGLE_CLIENT_ID")

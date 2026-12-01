@@ -1,4 +1,4 @@
-import enum
+﻿import enum
 from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user
+from app.core.security import Principal, get_current_user, get_principal
 from app.db.session import get_db
 from app.models.tenant import Tenant, TenantMembership, TenantRole
 from app.models.user import User
@@ -86,9 +86,24 @@ def get_tenant(tenant_id: UUID, current: User = Depends(get_current_user), db: S
 def authorize_tenant(
     tenant_id: UUID,
     body: AuthorizationRequest,
-    current: User = Depends(get_current_user),
+    principal: Principal = Depends(get_principal),
     db: Session = Depends(get_db),
 ):
+    if principal.kind == "service":
+        account = principal.account
+        if account is None:
+            raise HTTPException(status_code=401, detail="Invalid service principal")
+        # A machine principal may only act inside its own tenant and its granted scopes.
+        if account.tenant_id != tenant_id:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        if body.permission.value not in principal.permissions:
+            raise HTTPException(status_code=403, detail="Insufficient tenant permissions")
+        return AuthorizedContext(
+            user_id=account.id, tenant_id=tenant_id, role=TenantRole.owner, permission=body.permission,
+        )
+    current = principal.user
+    if current is None:
+        raise HTTPException(status_code=401, detail="Invalid principal")
     _, membership = tenant_service.get_tenant_membership(db, current.id, tenant_id)
     if membership.role != TenantRole.owner and body.permission not in MEMBER_PERMISSIONS:
         raise HTTPException(status_code=403, detail="Insufficient tenant permissions")

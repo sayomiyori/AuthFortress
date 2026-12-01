@@ -28,6 +28,27 @@ def create_access_token(
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
+def create_service_token(
+    settings: Settings,
+    *,
+    account_id: str,
+    tenant_id: str,
+    permissions: list[str],
+) -> str:
+    """Short-lived machine token; it carries no session and no user identity."""
+    now = datetime.now(UTC)
+    exp = now + timedelta(minutes=settings.service_token_expire_minutes)
+    payload = {
+        "sub": account_id,
+        "tenant_id": tenant_id,
+        "permissions": permissions,
+        "type": "service",
+        "iat": int(now.timestamp()),
+        "exp": exp,
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
 def create_refresh_token(
     settings: Settings,
     *,
