@@ -78,7 +78,26 @@ def list_tenants(
 
 
 @router.get("/{tenant_id}", response_model=TenantView)
-def get_tenant(tenant_id: UUID, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_tenant(
+    tenant_id: UUID,
+    principal: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
+):
+    if principal.kind == "service":
+        account = principal.account
+        if account is None:
+            raise HTTPException(status_code=401, detail="Invalid service principal")
+        if account.tenant_id != tenant_id:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        if TenantPermission.tenant_read.value not in principal.permissions:
+            raise HTTPException(status_code=403, detail="Insufficient tenant permissions")
+        tenant = db.get(Tenant, tenant_id)
+        if tenant is None or not tenant.is_active:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        return TenantView(id=tenant.id, name=tenant.name, role=TenantRole.owner, created_at=tenant.created_at)
+    current = principal.user
+    if current is None:
+        raise HTTPException(status_code=401, detail="Invalid principal")
     return _view(*tenant_service.get_tenant_membership(db, current.id, tenant_id))
 
 
