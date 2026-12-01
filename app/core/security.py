@@ -1,11 +1,14 @@
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
 
 import jwt
 from app.config import Settings, get_settings
 from app.core.redis_client import get_redis
 from app.db.session import get_db
+from app.models.service_account import ServiceAccount
 from app.models.session import UserSession
 from app.models.user import User, UserRole
 from fastapi import Depends, HTTPException, status
@@ -14,6 +17,16 @@ from redis import Redis
 from sqlalchemy.orm import Session
 
 security_scheme = HTTPBearer(auto_error=False)
+
+
+@dataclass(frozen=True)
+class Principal:
+    """Either a human session or a tenant-scoped service account."""
+
+    kind: Literal["user", "service"]
+    user: User | None
+    account: ServiceAccount | None
+    permissions: tuple[str, ...]
 
 
 def get_current_user(
@@ -136,6 +149,47 @@ def get_current_session_id(
     if payload.get("type") != "access":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type")
     return str(sid)
+
+
+def get_principal(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    redis_client: Redis = Depends(get_redis),
+) -> Principal:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token = (credentials.credentials or "").strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+    except jwt.PyJWTError as e:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from e
+    if payload.get("type") == "service":
+        try:
+            account_id = uuid.UUID(str(payload.get("sub")))
+        except ValueError as e:
+            raise HTTPException(status_code=401, detail="Invalid service token") from e
+        account = db.get(ServiceAccount, account_id)
+        if account is None or not account.is_active or account.revoked_at is not None:
+            raise HTTPException(status_code=401, detail="Service account inactive")
+        if str(account.tenant_id) != str(payload.get("tenant_id")):
+            raise HTTPException(status_code=401, detail="Service scope mismatch")
+        return Principal("service", None, account, tuple(payload.get("permissions") or ()))
+    return Principal("user", get_current_user(credentials, db, settings, redis_client), None, ())
 
 
 def require_role(*roles: UserRole) -> Callable[..., User]:
