@@ -17,6 +17,7 @@ from app.core.rate_limiter import sliding_window_allow
 from app.core.redis_client import get_redis
 from app.core.security import get_current_session_id, get_current_user
 from app.db.session import get_db
+from app.models.oauth_account import OAuthAccount
 from app.models.user import User
 from app.services import auth_service, jwt_service
 from app.services.audit_service import write_audit
@@ -30,12 +31,16 @@ from app.services.oauth.account_service import (
 )
 from app.services.oauth.base import OAuthProvider
 from app.services.oauth.factory import OAuthFactory
+from app.services.totp_stepup import grant as grant_totp_stepup
 
 router = APIRouter()
 
 STATE_TTL_SECONDS = 600
 STATE_REDIS_PREFIX = "oauth:state:"
 LINK_STATE_REDIS_PREFIX = "oauth_link_state:"
+# Step-up for passwordless accounts: a completed provider round-trip binds the
+# current session to one TOTP enrollment, single use.
+STEPUP_STATE_REDIS_PREFIX = "oauth_stepup_state:"
 
 
 class OAuthLinkStartBody(BaseModel):
@@ -63,6 +68,11 @@ class OAuthUnlinkBody(BaseModel):
 class OAuthUnlinkResponse(BaseModel):
     unlinked: bool = True
     provider: str
+
+
+class OAuthStepupStartResponse(BaseModel):
+    authorization_url: str
+    state: str
 
 
 def _enforce_oauth_stepup_limit(redis_client: Redis, user: User, *, route: str) -> None:
@@ -182,6 +192,19 @@ async def oauth_callback(
             link_raw=link_raw,
             db=db,
             settings=settings,
+            redis_client=redis_client,
+        )
+
+    stepup_raw = cast(
+        str | None,
+        redis_client.getdel(f"{STEPUP_STATE_REDIS_PREFIX}{state}") if state.isascii() else None,
+    )
+    if stepup_raw:
+        return await _handle_oauth_stepup_callback(
+            request=request,
+            oauth=oauth,
+            stepup_raw=stepup_raw,
+            db=db,
             redis_client=redis_client,
         )
 
@@ -385,6 +408,126 @@ async def _handle_oauth_link_callback(
         )
 
     return JSONResponse({"linked": True, "provider": oauth.name})
+
+
+async def _handle_oauth_stepup_callback(
+    *,
+    request: Request,
+    oauth: OAuthProvider,
+    stepup_raw: str,
+    db: Session,
+    redis_client: Redis,
+) -> JSONResponse:
+    """Bind one TOTP enrollment to the current session after a provider round-trip."""
+    try:
+        state_data = json.loads(str(stepup_raw))
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corrupt OAuth state") from None
+
+    if (
+        not isinstance(state_data, dict)
+        or not isinstance(state_data.get("user_id"), str)
+        or not isinstance(state_data.get("sid"), str)
+        or not state_data["sid"]
+        or not isinstance(state_data.get("provider"), str)
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corrupt OAuth state")
+
+    if state_data["provider"] != oauth.name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Provider mismatch")
+
+    try:
+        user_uuid = UUID(state_data["user_id"])
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corrupt OAuth state") from None
+
+    sid = state_data["sid"]
+    pre_user = db.query(User).filter(User.id == user_uuid).first()
+    if (
+        pre_user is None
+        or not pre_user.is_active
+        or not auth_service.session_is_active(db, redis_client, user_id=user_uuid, session_id=sid)
+    ):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has ended")
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            token = await oauth.exchange_code(str(request.url), client)
+            profile = await oauth.fetch_profile(token, client)
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"OAuth provider HTTP error: {e.response.status_code}",
+        ) from e
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="OAuth token exchange failed") from None
+
+    linked = (
+        db.query(OAuthAccount)
+        .filter(
+            OAuthAccount.user_id == user_uuid,
+            OAuthAccount.provider == oauth.name,
+            OAuthAccount.provider_user_id == profile.provider_user_id,
+        )
+        .first()
+    )
+    if linked is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Identity is not linked to this account",
+        )
+
+    grant_totp_stepup(redis_client, user_uuid, sid)
+    write_audit(
+        db,
+        action="2fa_stepup",
+        user_id=user_uuid,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+        details={"provider": oauth.name, "result": "completed"},
+    )
+    return JSONResponse({"stepup": True, "provider": oauth.name})
+
+
+@router.post("/{provider}/stepup/start", response_model=OAuthStepupStartResponse)
+def oauth_stepup_start(
+    provider: str,
+    request: Request,
+    oauth: OAuthProvider = Depends(_provider_dep),
+    current: User = Depends(get_current_user),
+    current_session_id: str = Depends(get_current_session_id),
+    db: Session = Depends(get_db),
+    redis_client: Redis = Depends(get_redis),
+):
+    _enforce_oauth_stepup_limit(redis_client, current, route="oauth_stepup_start")
+    locked = _lock_caller(db, redis_client, user_id=current.id, session_id=current_session_id)
+    if locked.hashed_password is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Use the password step-up for this account",
+        )
+    if db.query(OAuthAccount).filter(OAuthAccount.user_id == locked.id).first() is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No linked identity provider")
+
+    state = secrets.token_urlsafe(32)
+    payload = json.dumps(
+        {"user_id": str(locked.id), "sid": str(current_session_id), "provider": oauth.name},
+    )
+    redis_client.setex(f"{STEPUP_STATE_REDIS_PREFIX}{state}", STATE_TTL_SECONDS, payload)
+    write_audit(
+        db,
+        action="2fa_stepup_start",
+        user_id=locked.id,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+        details={"provider": oauth.name},
+    )
+    return OAuthStepupStartResponse(
+        authorization_url=oauth.create_authorization_url(state),
+        state=state,
+    )
 
 
 @router.post("/{provider}/link/start", response_model=OAuthLinkStartResponse)

@@ -31,6 +31,7 @@ from app.services.email_verification_service import (
 )
 from app.services.jwt_service import create_temp_2fa_token, decode_temp_2fa_token
 from app.services.oauth.token_crypto import decrypt_token, encrypt_token
+from app.services.totp_stepup import consume as consume_totp_stepup
 
 router = APIRouter()
 
@@ -152,7 +153,9 @@ class TwoFASetupResponse(BaseModel):
 
 
 class TwoFASetupBody(BaseModel):
-    current_password: str
+    # Passwordless (OAuth-only) accounts pass no password and rely on a provider
+    # step-up that the OAuth callback grants to this session.
+    current_password: str | None = None
 
 
 class TwoFAVerifyBody(BaseModel):
@@ -591,16 +594,23 @@ def twofa_setup(
     current = _lock_caller(
         db, redis_client, user_id=current.id, session_id=current_session_id
     )
-    if not _verify_current_password(current, body.current_password):
+    stepup_method = "password"
+    authorized = _verify_current_password(current, body.current_password)
+    if not authorized and current.hashed_password is None:
+        stepup_method = "oauth_stepup"
+        authorized = consume_totp_stepup(redis_client, current.id, current_session_id)
+    if not authorized:
         write_audit(
             db,
             action="2fa_setup",
             user_id=current.id,
             ip_address=_client_ip(request),
             user_agent=request.headers.get("user-agent"),
-            details={"result": "invalid_password"},
+            details={"result": "denied", "method": stepup_method},
         )
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid current password")
+        detail = ("OAuth step-up required" if current.hashed_password is None
+                  else "Invalid current password")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
     if current.totp_enabled:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Disable existing 2FA before setup")
     secret = totp_service.generate_totp_secret()
