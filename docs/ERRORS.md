@@ -131,8 +131,11 @@
   lock, bounded by five shared step-up attempts per account per minute before
   bcrypt and before the lock. Missing, wrong, oversized, malformed-Unicode and
   OAuth-only (no local password) input is denied generically without echoing the
-  value; failures revoke nothing. An explicit OAuth re-authentication flow is
-  still open, so OAuth-only accounts cannot enroll yet.
+  value; failures revoke nothing. OAuth-only accounts enroll through a provider
+  step-up instead: `POST /api/v1/oauth/{provider}/stepup/start` returns an
+  authorization URL, the callback binds the initiating session once (300 s,
+  single use), and `POST /api/v1/auth/2fa/setup` consumes that grant instead of a
+  password.
 - Regressions: session revocation on enable/disable, caller retention, no
   revocation on failure, backup-code rollback, OAuth deactivation between link
   and issuance, stolen bearer without password, shared limiter with 429
